@@ -94,6 +94,7 @@ gst_v4l2dec_buffer_pool_alloc_buffer (GstBufferPool * bpool,
   GstBuffer *newbuf;
   GstV4L2DecMeta *meta;
   guint index;
+  struct v4l2_plane planes[1];
 #ifdef USE_V4L2_MEMORY_DMABUF
   struct v4l2_exportbuffer expbuf;
 #endif
@@ -107,9 +108,12 @@ gst_v4l2dec_buffer_pool_alloc_buffer (GstBufferPool * bpool,
       pool);
 
   memset (&meta->vbuffer, 0, sizeof (struct v4l2_buffer));
+  memset(planes, 0, sizeof(planes));
   meta->vbuffer.index = index;
-  meta->vbuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  meta->vbuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   meta->vbuffer.memory = V4L2_MEMORY_MMAP;
+  meta->vbuffer.m.planes = planes;
+  meta->vbuffer.length = 1;
 
   if (v4l2_ioctl (pool->video_fd, VIDIOC_QUERYBUF, &meta->vbuffer) < 0)
     goto querybuf_failed;
@@ -132,17 +136,18 @@ gst_v4l2dec_buffer_pool_alloc_buffer (GstBufferPool * bpool,
 
   gst_buffer_append_memory (newbuf,
       gst_dmabuf_allocator_alloc (pool->allocator, expbuf.fd,
-          meta->vbuffer.length));
+          meta->vbuffer.m.planes[0].length));
 #else
-  meta->mem = v4l2_mmap (0, meta->vbuffer.length,
+  meta->mem = v4l2_mmap (0, meta->vbuffer.m.planes[0].length,
       PROT_READ | PROT_WRITE, MAP_SHARED, pool->video_fd,
-      meta->vbuffer.m.offset);
+      meta->vbuffer.m.planes[0].m.mem_offset);
   if (meta->mem == MAP_FAILED)
     goto mmap_failed;
 
   gst_buffer_append_memory (newbuf,
       gst_memory_new_wrapped (GST_MEMORY_FLAG_NO_SHARE,
-          meta->mem, meta->vbuffer.length, 0, meta->vbuffer.length, NULL,
+          meta->mem, meta->vbuffer.m.planes[0].length, 0,
+          meta->vbuffer.m.planes[0].length, NULL,
           NULL));
 #endif
   pool->num_allocated++;
@@ -301,7 +306,7 @@ gst_v4l2dec_buffer_pool_stop (GstBufferPool * bpool)
   if (pool->num_buffers > 0) {
     struct v4l2_requestbuffers breq;
     memset (&breq, 0, sizeof (struct v4l2_requestbuffers));
-    breq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    breq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     breq.count = 0;
     breq.memory = V4L2_MEMORY_MMAP;
     if (v4l2_ioctl (pool->video_fd, VIDIOC_REQBUFS, &breq) < 0) {
@@ -322,12 +327,15 @@ gst_v4l2dec_buffer_pool_acquire_buffer (GstBufferPool * bpool,
   GstBuffer *outbuf;
   struct v4l2_buffer vbuffer;
   GstClockTime timestamp;
+  struct v4l2_plane planes[1];
 
   GST_DEBUG_OBJECT (pool, "acquire buffer from pool %p", pool);
 
   memset (&vbuffer, 0x00, sizeof (vbuffer));
-  vbuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  vbuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   vbuffer.memory = V4L2_MEMORY_MMAP;
+  vbuffer.m.planes = planes;
+  vbuffer.length = 1;
 
   GST_DEBUG_OBJECT (pool, "dequeue buffer (capture type)");
 
