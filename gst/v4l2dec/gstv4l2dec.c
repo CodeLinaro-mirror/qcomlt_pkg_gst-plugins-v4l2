@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <poll.h>
 
 #include <linux/videodev2.h>
 #include "gstv4l2dec.h"
@@ -29,7 +30,13 @@ GST_DEBUG_CATEGORY (gst_v4l2dec_debug);
 #define NB_BUF_INPUT 1
 #define NB_BUF_OUTPUT 2         /* nb frames necessary for display pipeline */
 
+#define OUT_PLANES 1
+#define CAP_PLANES 1
+
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof(x[0]))
+
+#define LUMA_PLANE 0
+#define CHROMA_PLANE 1
 
 #define parent_class gst_v4l2dec_parent_class
 G_DEFINE_TYPE (GstV4L2Dec, gst_v4l2dec, GST_TYPE_VIDEO_DECODER);
@@ -77,8 +84,8 @@ struct type_io_v4l2
 };
 
 struct type_io_v4l2 type_io[] = {
-  {V4L2_BUF_TYPE_VIDEO_OUTPUT, (gchar *) "V4L2_BUF_TYPE_VIDEO_OUTPUT"},
-  {V4L2_BUF_TYPE_VIDEO_CAPTURE, (gchar *) "V4L2_BUF_TYPE_VIDEO_CAPTURE"},
+  {V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, (gchar *) "V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE"},
+  {V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, (gchar *) "V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE"},
 };
 
 static GstStaticPadTemplate gst_v4l2dec_sink_template =
@@ -295,26 +302,26 @@ gst_v4l2dec_open_device (GstV4L2Dec * dec, __u32 fmt, __u32 width, __u32 height,
   int libv4l2_fd;
 
   memset (&try_fmt, 0, sizeof try_fmt);
-  try_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-  try_fmt.fmt.pix.pixelformat = fmt;
+  try_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  try_fmt.fmt.pix_mp.pixelformat = fmt;
 
   memset (&s_fmt, 0, sizeof s_fmt);
-  s_fmt.fmt.pix.width = width;
-  s_fmt.fmt.pix.height = height;
-  s_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  s_fmt.fmt.pix_mp.width = width;
+  s_fmt.fmt.pix_mp.height = height;
+  s_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 
   /* particular case of MJPEG : pixel format could be different that YUV420 */
   if (fmt == V4L2_PIX_FMT_MJPEG)
-    s_fmt.fmt.pix.sizeimage = (width * height); /* for MJPEG, let's take YUV422 (w*h*2) largely with /2 compression (so w*h *2 / 2) */
+    s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (width * height); /* for MJPEG, let's take YUV422 (w*h*2) largely with /2 compression (so w*h *2 / 2) */
   else
-    s_fmt.fmt.pix.sizeimage = ((width * height * 3 / 2) / 2);   /* expecting video compression to acheive /2 */
+    s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = ((width * height * 3 / 2) / 2);   /* expecting video compression to acheive /2 */
 
-  s_fmt.fmt.pix.pixelformat = fmt;
+  s_fmt.fmt.pix_mp.pixelformat = fmt;
 
   if (interlace_mode == GST_VIDEO_INTERLACE_MODE_PROGRESSIVE)
-    s_fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    s_fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
   else
-    s_fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
+    s_fmt.fmt.pix_mp.field = V4L2_FIELD_INTERLACED;
 
   found = FALSE;
   for (i = 0; i < MAX_DEVICES; i++) {
@@ -655,7 +662,44 @@ gst_v4l2dec_start (GstVideoDecoder * decoder)
   GstV4L2Dec *dec = GST_V4L2DEC (decoder);
   GST_DEBUG_OBJECT (dec, "Starting");
 
+  pthread_mutex_init (&dec->lock, 0);
+  sem_init (&dec->sem_done, 0, 0);
+
   return TRUE;
+}
+
+/* Decoder commands */
+#define V4L2_DEC_QCOM_CMD_FLUSH  (4)
+
+/* Flags for V4L2_DEC_QCOM_CMD_FLUSH */
+#define V4L2_DEC_QCOM_CMD_FLUSH_OUTPUT  (1 << 0)
+#define V4L2_DEC_QCOM_CMD_FLUSH_CAPTURE (1 << 1)
+
+static int decoder_flush_and_stop(GstV4L2Dec *dec)
+{
+  struct v4l2_decoder_cmd cmd;
+  int ret;
+
+  memset (&cmd, 0, sizeof cmd);
+
+  cmd.cmd = V4L2_DEC_QCOM_CMD_FLUSH;
+  cmd.flags = V4L2_DEC_QCOM_CMD_FLUSH_OUTPUT |
+              V4L2_DEC_QCOM_CMD_FLUSH_CAPTURE;
+
+  ret = v4l2_ioctl (dec->fd, VIDIOC_DECODER_CMD, &cmd);
+  if (ret < 0)
+    GST_WARNING_OBJECT (dec, "Unable to flush decoder (%s)",
+      strerror(errno));
+
+  memset (&cmd, 0, sizeof cmd);
+  cmd.cmd = V4L2_DEC_CMD_STOP;
+
+  ret = v4l2_ioctl (dec->fd, VIDIOC_DECODER_CMD, &cmd);
+  if (ret < 0)
+    GST_WARNING_OBJECT (dec, "Unable to stop decoder (%s)",
+      strerror(errno));
+
+  return ret;
 }
 
 /* Stop Stream + Munmaping + Close thread and device */
@@ -674,14 +718,16 @@ gst_v4l2dec_stop (GstVideoDecoder * decoder)
     dec->header = NULL;
   }
 
-  type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  decoder_flush_and_stop(dec);
+
+  type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   if (v4l2_ioctl (dec->fd, VIDIOC_STREAMOFF, &type) < 0)
     GST_WARNING_OBJECT (dec, "Unable to stop stream on output err=%s",
         strerror (errno));
 
   GST_DEBUG_OBJECT (dec, "STREAM OFF OUTPUT");
 
-  type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   if (v4l2_ioctl (dec->fd, VIDIOC_STREAMOFF, &type) < 0)
     GST_WARNING_OBJECT (dec, "Unable to stop stream on capture err=%s",
         strerror (errno));
@@ -748,6 +794,9 @@ gst_v4l2dec_stop (GstVideoDecoder * decoder)
     dec->fd = -1;
   }
 
+  pthread_mutex_destroy (&dec->lock);
+  sem_destroy (&dec->sem_done);
+
   GST_DEBUG_OBJECT (dec, "Stopped !!");
 
   return TRUE;
@@ -784,17 +833,16 @@ gst_v4l2dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
   GstStructure *structure;
   const gchar *s;
   gint i;
-  gint type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
   gint retval = 0;
   gint width = 0;
   gint height = 0;
   GstVideoInterlaceMode interlace_mode;
+  struct v4l2_plane planes[OUT_PLANES];
 
   __u32 streamformat;
   int fd;
   struct v4l2_requestbuffers reqbuf;
   struct v4l2_buffer querybuf;
-  struct v4l2_buffer qbuf;
 
   GST_DEBUG_OBJECT (dec, "Setting format: %" GST_PTR_FORMAT, state->caps);
 
@@ -851,7 +899,7 @@ gst_v4l2dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
 
   /* Memory mapping for input buffers in V4L2 */
   memset (&reqbuf, 0, sizeof reqbuf);
-  reqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  reqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   reqbuf.count = NB_BUF_INPUT;
   reqbuf.memory = V4L2_MEMORY_MMAP;
   if (v4l2_ioctl (dec->fd, VIDIOC_REQBUFS, &reqbuf) < 0)
@@ -859,35 +907,31 @@ gst_v4l2dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
 
   dec->mmap_virtual_input = malloc (sizeof (void *) * reqbuf.count);
   dec->mmap_size_input = malloc (sizeof (void *) * reqbuf.count);
+  dec->out_buf_cnt = reqbuf.count;
 
   memset (&querybuf, 0, sizeof querybuf);
-  querybuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  querybuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   querybuf.memory = V4L2_MEMORY_MMAP;
+  querybuf.m.planes = planes;
+  querybuf.length = OUT_PLANES;
+
   for (i = 0; i < reqbuf.count; i++) {
     void *ptr;
     querybuf.index = i;
     dec->current_nb_buf_input++;
+    memset(planes, 0, sizeof(planes));
 
     /* Memory mapping for input buffers in GStreamer */
     if (v4l2_ioctl (dec->fd, VIDIOC_QUERYBUF, &querybuf) < 0)
       goto error_ioc_querybuf;
-    ptr = v4l2_mmap (NULL, querybuf.length, PROT_READ | PROT_WRITE,
-        MAP_SHARED, dec->fd, querybuf.m.offset);
+    ptr = v4l2_mmap (NULL, querybuf.m.planes[0].length, PROT_READ | PROT_WRITE,
+        MAP_SHARED, dec->fd, querybuf.m.planes[0].m.mem_offset);
     if (ptr == MAP_FAILED)
       goto error_map_fail;
 
     dec->mmap_virtual_input[i] = ptr;
-    dec->mmap_size_input[i] = querybuf.length;
-
-    qbuf = querybuf;            /* index from querybuf */
-    qbuf.bytesused = 0;         /* enqueue it with no data */
-    if (v4l2_ioctl (dec->fd, VIDIOC_QBUF, &qbuf) < 0)
-      goto error_ioc_qbuf;
+    dec->mmap_size_input[i] = querybuf.m.planes[0].length;
   }
-
-  /* Start stream on input */
-  if (v4l2_ioctl (dec->fd, VIDIOC_STREAMON, &type) < 0)
-    goto error_ioc_streamon;
 
   dec->input_setup = TRUE;
 
@@ -927,19 +971,6 @@ error_map_fail:
     GST_ERROR_OBJECT (dec, "Failed to map input buffer");
     return FALSE;
   }
-error_ioc_qbuf:
-  {
-    GST_ERROR_OBJECT (dec, "Enqueuing buffer failed err=%s", strerror (errno));
-    unmap_input_buf (dec);
-    return FALSE;
-  }
-error_ioc_streamon:
-  {
-    GST_ERROR_OBJECT (dec, "Unable to start input stream err=%s",
-        strerror (errno));
-    unmap_input_buf (dec);
-    return FALSE;
-  }
 }
 
 static void
@@ -950,6 +981,201 @@ unmap_input_buf (GstV4L2Dec * dec)
       v4l2_munmap (dec->mmap_virtual_input[i], dec->mmap_size_input[i]);
 }
 
+static GstFlowReturn
+acquire_from_downstream(GstVideoDecoder *decoder)
+{
+  GstV4L2Dec *dec = GST_V4L2DEC (decoder);
+  GstBuffer *output_buffer;
+  struct v4l2_buffer dqbuf;
+
+  if (!dec->downstream_pool)
+    return GST_FLOW_ERROR;
+
+  GST_DEBUG_OBJECT (dec, "trying to dequeue frame");
+
+  memset (&dqbuf, 0, sizeof dqbuf);
+  dqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  dqbuf.memory = V4L2_MEMORY_DMABUF;
+
+  GST_DEBUG_OBJECT (dec, "dequeue buffer (capture type)");
+
+  if (v4l2_ioctl (dec->fd, VIDIOC_DQBUF, &dqbuf) < 0)
+    goto out; /* STREAMOFF */
+
+  GST_DEBUG_OBJECT (dec, "dequeue buffer (capture type) dqbuf.index %d",
+                    dqbuf.index);
+
+  /* get back GstBuffer from V4L2 index */
+  output_buffer = dec->downstream_buffers[dqbuf.index];
+  GST_BUFFER_TIMESTAMP(output_buffer) = GST_TIMEVAL_TO_TIME(dqbuf.timestamp);
+
+  /* set top/bottom field first if v4l2_buffer has the information */
+  if ((dqbuf.field == V4L2_FIELD_INTERLACED_TB) ||
+      (dqbuf.field == V4L2_FIELD_INTERLACED)) {
+    GST_BUFFER_FLAG_SET (output_buffer, GST_VIDEO_BUFFER_FLAG_INTERLACED);
+    GST_BUFFER_FLAG_SET (output_buffer, GST_VIDEO_BUFFER_FLAG_TFF);
+  } else if (dqbuf.field == V4L2_FIELD_INTERLACED_BT) {
+    GST_BUFFER_FLAG_SET (output_buffer, GST_VIDEO_BUFFER_FLAG_INTERLACED);
+    GST_BUFFER_FLAG_UNSET (output_buffer, GST_VIDEO_BUFFER_FLAG_TFF);
+  } else {
+    /* per default, the frame is considered as progressive */
+    GST_BUFFER_FLAG_UNSET (output_buffer, GST_VIDEO_BUFFER_FLAG_INTERLACED);
+    GST_BUFFER_FLAG_UNSET (output_buffer, GST_VIDEO_BUFFER_FLAG_TFF);
+  }
+
+  return GST_FLOW_OK;
+
+out:
+  return GST_FLOW_ERROR;
+}
+
+static void
+return_capture_buffer (GstVideoDecoder *decoder, GstBuffer *output_buffer)
+{
+  GstV4L2Dec *dec = GST_V4L2DEC (decoder);
+  GstVideoInfo *info = &dec->output_state->info;
+  GstVideoCodecFrame *frame;
+  GstVideoFrameFlags flags = 0;
+
+  frame = gst_video_decoder_get_oldest_frame (decoder);
+
+  if (frame == NULL) {
+    if (dec->pool) {
+      gst_buffer_pool_release_buffer (dec->pool, output_buffer);
+    }
+    return;
+  }
+
+  /* buffer flags enhance the meta flags */
+  if (GST_BUFFER_FLAG_IS_SET (output_buffer, GST_VIDEO_BUFFER_FLAG_INTERLACED))
+    flags |= GST_VIDEO_FRAME_FLAG_INTERLACED;
+  if (GST_BUFFER_FLAG_IS_SET (output_buffer, GST_VIDEO_BUFFER_FLAG_TFF))
+    flags |= GST_VIDEO_FRAME_FLAG_TFF;
+
+  //TODO: find better place to fill alignment/offset?
+  {
+    gint chroma_offset;
+    gint chroma_alignment;
+
+    info->stride[LUMA_PLANE] = GST_ROUND_UP_128 (info->width);
+    info->stride[CHROMA_PLANE] = info->stride[LUMA_PLANE];
+
+    chroma_alignment = GST_ROUND_UP_128 (info->width) *
+                       GST_ROUND_UP_32 (info->height);
+    chroma_offset = GST_ROUND_UP_N (chroma_alignment, 4096);
+
+    info->offset[CHROMA_PLANE] = chroma_offset;
+  }
+
+  /* Add alignment info */
+  gst_buffer_add_video_meta_full (output_buffer,
+                                  flags,
+                                  GST_VIDEO_INFO_FORMAT (info),
+                                  GST_VIDEO_INFO_WIDTH (info),
+                                  GST_VIDEO_INFO_HEIGHT (info),
+                                  GST_VIDEO_INFO_N_PLANES (info),
+                                  info->offset, info->stride);
+
+  frame->output_buffer = output_buffer;
+  frame->pts = output_buffer->pts;
+
+  /* Decrease the refcount of the frame so that the frame is released by the
+   * gst_video_decoder_finish_frame function and so that the output buffer is
+   * writable when it's pushed downstream */
+  gst_video_codec_frame_unref (frame);
+
+  gst_video_decoder_finish_frame (decoder, frame);
+
+  GST_DEBUG_OBJECT (dec, "-->Frame pushed buffer %p", output_buffer);
+}
+
+/* The thread is in charge of retrieve the decoded frame from V4L2
+ * and push it to the next pad */
+static void *
+poll_out_thread (void *arg)
+{
+  GstVideoDecoder *decoder = (GstVideoDecoder *) arg;
+  GstV4L2Dec *dec = GST_V4L2DEC (decoder);
+  GstFlowReturn ret = GST_FLOW_OK;
+  gint exit = 0;
+  struct pollfd pfd;
+  short revents;
+  struct v4l2_buffer dqbuf;
+  struct v4l2_plane planes[OUT_PLANES];
+
+  GST_DEBUG_OBJECT (dec, "Poll out thread started");
+
+  pfd.fd = dec->fd;
+  pfd.events = POLLOUT | POLLWRNORM | POLLIN | POLLRDNORM;
+
+  while (exit == 0) {
+
+    ret = poll(&pfd, 1, 10000);
+    if (!ret) {
+      GST_ERROR_OBJECT (dec, "Poll timeout error");
+      continue;
+    } else if (ret < 0) {
+      GST_ERROR_OBJECT (dec, "Poll error %s", strerror (errno));
+      break;
+    }
+
+    revents = pfd.revents;
+
+    if (revents & (POLLIN | POLLRDNORM)) {
+      GstBuffer *output_buffer;
+
+      GST_DEBUG_OBJECT (dec, "revent for capture buffer type");
+
+      if (dec->pool) {
+        ret = gst_buffer_pool_acquire_buffer (dec->pool, &output_buffer, NULL);
+        if (ret != GST_FLOW_OK) { /* logically caused by STREAMOFF */
+          GST_LOG_OBJECT (dec, "The pool is no more active %d", ret);
+        }
+      } else if (dec->downstream_pool) {
+        ret = acquire_from_downstream (decoder);
+        if (ret != GST_FLOW_OK)
+          GST_LOG_OBJECT (dec, "The pool is no more active %d", ret);
+      }
+
+      return_capture_buffer(decoder, output_buffer);
+    }
+
+    if (revents & (POLLOUT | POLLWRNORM)) {
+
+      /* Dequeue a V4L2 buffer where to write */
+      memset (&dqbuf, 0, sizeof dqbuf);
+      memset (planes, 0, sizeof(planes));
+      dqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+      dqbuf.memory = V4L2_MEMORY_MMAP;
+      dqbuf.m.planes = planes;
+      dqbuf.length = OUT_PLANES;
+
+      if (v4l2_ioctl (dec->fd, VIDIOC_DQBUF, &dqbuf) < 0) {
+        GST_ERROR_OBJECT (dec, "Error on output dqbuf %s", strerror (errno));
+        continue;
+      }
+
+      pthread_mutex_lock(&dec->lock);
+      dec->out_buf_flag[dqbuf.index] = 0;
+      pthread_mutex_unlock(&dec->lock);
+
+      sem_post (&dec->sem_done);
+
+      GST_DEBUG_OBJECT (dec, "dequeued output buffer %d", dqbuf.index);
+    }
+
+  }
+
+  GST_DEBUG_OBJECT (dec, "-->Leaving the pool out thread!");
+
+  return NULL;
+}
+
+#define V4L2_CID_MPEG_MSM_VIDC_BASE (V4L2_CTRL_CLASS_MPEG | 0x2000)
+
+#define V4L2_CID_MPEG_VIDC_VIDEO_CONTINUE_DATA_TRANSFER \
+        (V4L2_CID_MPEG_MSM_VIDC_BASE + 5)
+
 /* setup output (Capture for V4L2) with the Header if not yet done
  * else : go to decode for each AU available */
 static GstFlowReturn
@@ -957,84 +1183,65 @@ gst_v4l2dec_setup_output (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 {
   GstV4L2Dec *dec = GST_V4L2DEC (decoder);
   GstFlowReturn ret = GST_FLOW_OK;
-
-  GstBuffer *header = NULL;
-  GstMapInfo mapinfo = { 0, };
-
   GstVideoAlignment align;
-
-  struct v4l2_buffer dqbuf;
-  struct v4l2_format g_fmt;
+  struct v4l2_format g_fmt, s_fmt;
   struct v4l2_crop g_crop;
-  struct v4l2_buffer qbuf;
   struct v4l2_requestbuffers reqbufs;
   gint type;
-  void *au_data;
-  int au_size;
-  void *v4l2_data;
-  __u32 v4l2_size;
   GstBufferPool *pool;
   __u32 width, height, aligned_width, aligned_height;
   __u32 fmt;
   __u32 size;
+  struct v4l2_control control;
 
-  /* Dequeue a V4L2 buffer where to write */
-  memset (&dqbuf, 0, sizeof dqbuf);
-  dqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-  dqbuf.memory = V4L2_MEMORY_MMAP;
-  if (v4l2_ioctl (dec->fd, VIDIOC_DQBUF, &dqbuf) < 0)
-    goto error_ioc_dqbuf;
+  control.id = V4L2_CID_MPEG_VIDC_VIDEO_CONTINUE_DATA_TRANSFER;
+  control.value = 1;
 
-  v4l2_data = dec->mmap_virtual_input[dqbuf.index];
-  v4l2_size = dqbuf.length;
+  if (ioctl(dec->fd, VIDIOC_S_CTRL, &control))
+    goto error_ioc_s_ctrl;
 
-  /* Copy header in V4L2 buffer */
-  if (dec->header)
-    header = dec->header;       /* Header derived from codec_data processing */
-  else if (dec->codec_data)
-    header = dec->codec_data;   /* Header is codec_data */
-  else
-    header = frame->input_buffer;       /* Header is within input gst buffer */
+  /* Start stream on input */
+  type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  if (v4l2_ioctl (dec->fd, VIDIOC_STREAMON, &type) < 0)
+    goto error_ioc_streamon_out;
 
-  gst_buffer_map (header, &mapinfo, GST_MAP_READ);
-  au_data = mapinfo.data;
-  au_size = mapinfo.size;
-  if (au_size > v4l2_size) {
-    gst_buffer_unmap (header, &mapinfo);
-    goto error_au_size;
-  }
-  memcpy (v4l2_data, au_data, au_size);
-  gst_buffer_unmap (header, &mapinfo);
+  GST_DEBUG_OBJECT (dec, "streamon on output queue - success");
 
-  /* Queue V4L2 buffer */
-  qbuf = dqbuf;                 /* index from dqbuf */
-  qbuf.bytesused = au_size;
-  if (v4l2_ioctl (dec->fd, VIDIOC_QBUF, &qbuf) < 0)
-    goto error_ioc_qbuf;
+  memset (&s_fmt, 0, sizeof s_fmt);
+  s_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+  s_fmt.fmt.pix_mp.width = dec->width;
+  s_fmt.fmt.pix_mp.height = dec->height;
+  s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+
+  ret = v4l2_ioctl (dec->fd, VIDIOC_S_FMT, &s_fmt);
+  if (ret != 0)
+    goto done;
 
   /* Get output frame format from V4L2 (read from header) */
   memset (&g_fmt, 0, sizeof g_fmt);
-  g_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  g_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   ret = v4l2_ioctl (dec->fd, VIDIOC_G_FMT, &g_fmt);
   if (ret != 0)
     goto done;                  /* Header not yet found */
 
   GST_DEBUG_OBJECT (dec,
-      "Format found from V4L2 :fmt:%s, width:%d, height:%d, bytesperline:%d, sizeimage:%d, pixelfmt:%s, field:%d",
-      v4l2_type_str (g_fmt.type), g_fmt.fmt.pix.width,
-      g_fmt.fmt.pix.height, g_fmt.fmt.pix.bytesperline,
-      g_fmt.fmt.pix.sizeimage, v4l2_fmt_str (g_fmt.fmt.pix.pixelformat),
-      g_fmt.fmt.pix.field);
+      "Format found from V4L2 :fmt:%s, width:%d, height:%d, "
+      "bytesperline:%d, sizeimage:%d, pixelfmt:%s, field:%d",
+      v4l2_type_str (g_fmt.type), g_fmt.fmt.pix_mp.width,
+      g_fmt.fmt.pix_mp.height, g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline,
+      g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage,
+      v4l2_fmt_str (g_fmt.fmt.pix_mp.pixelformat),
+      g_fmt.fmt.pix_mp.field);
 
-  aligned_width = g_fmt.fmt.pix.width;
-  aligned_height = g_fmt.fmt.pix.height;
-  fmt = g_fmt.fmt.pix.pixelformat;
-  size = g_fmt.fmt.pix.sizeimage;
+  aligned_width = g_fmt.fmt.pix_mp.width;
+  aligned_height = g_fmt.fmt.pix_mp.height;
+  fmt = g_fmt.fmt.pix_mp.pixelformat;
+  size = g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 
   /* Compute padding */
   gst_video_alignment_reset (&align);
   memset (&g_crop, 0, sizeof g_crop);
-  g_crop.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  g_crop.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   if (v4l2_ioctl (dec->fd, VIDIOC_G_CROP, &g_crop) < 0) {
     GST_DEBUG_OBJECT (dec, "Not able to get crop, default to %dx%d",
         aligned_width, aligned_height);
@@ -1095,7 +1302,7 @@ gst_v4l2dec_setup_output (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   if (!pool) {
     /* Request output buffers needed (MMAP mode) */
     memset (&reqbufs, 0, sizeof reqbufs);
-    reqbufs.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    reqbufs.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     reqbufs.count = NB_BUF_OUTPUT;
     reqbufs.memory = V4L2_MEMORY_MMAP;
 
@@ -1103,8 +1310,8 @@ gst_v4l2dec_setup_output (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
       goto error_ioc_reqbufs;
 
     /* construct a new buffer pool */
-    dec->pool = gst_v4l2dec_buffer_pool_new (dec, NULL, reqbufs.count,  /* driver nb of buffers needed */
-        g_fmt.fmt.pix.sizeimage, &align);
+    dec->pool = gst_v4l2dec_buffer_pool_new (dec, NULL, reqbufs.count, /* driver nb of buffers needed */
+        g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage, &align);
     if (dec->pool == NULL)
       goto error_new_pool;
 
@@ -1172,7 +1379,7 @@ gst_v4l2dec_setup_output (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 
       GST_DEBUG_OBJECT (dec, "Queue buffer (capture type)");
       memset (&qbuf, 0, sizeof qbuf);
-      qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
       qbuf.memory = V4L2_MEMORY_DMABUF;
       qbuf.index = i;
       qbuf.m.fd = fd;
@@ -1184,12 +1391,14 @@ gst_v4l2dec_setup_output (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   }
 
   /* Start streaming on output */
-  type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   if (v4l2_ioctl (dec->fd, VIDIOC_STREAMON, &type) < 0)
     goto error_ioc_streamon;
 
+  pthread_create (&dec->poll_out_thread, 0, poll_out_thread, decoder);
+
   /* Everything is ready, start the frame push thread */
-  gst_task_start (dec->frame_push_task);
+//  gst_task_start (dec->frame_push_task);
 
   /* Start the frame recycle thread */
   if (dec->downstream_pool)
@@ -1201,20 +1410,14 @@ done:
   return GST_FLOW_OK;
 
   /* Errors */
-error_ioc_dqbuf:
+error_ioc_s_ctrl:
   {
-    GST_ERROR_OBJECT (dec, "Dequeuing failed err=%s", strerror (errno));
+    GST_ERROR_OBJECT (dec, "Set control failed err=%s", strerror (errno));
     return GST_FLOW_ERROR;
   }
-error_au_size:
+error_ioc_streamon_out:
   {
-    GST_ERROR_OBJECT (dec, "Input size too large (%d > %d)", au_size,
-        v4l2_size);
-    return GST_FLOW_ERROR;
-  }
-error_ioc_qbuf:
-  {
-    GST_ERROR_OBJECT (dec, "Enqueuing failed err=%s", strerror (errno));
+    GST_ERROR_OBJECT (dec, "Streamon (output) failed err=%s", strerror (errno));
     return GST_FLOW_ERROR;
   }
 error_ioc_reqbufs:
@@ -1287,15 +1490,19 @@ gst_v4l2dec_decode (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   gsize gstsize;
   struct v4l2_buffer dqbuf;
   struct v4l2_buffer qbuf;
-
+  struct v4l2_plane planes[OUT_PLANES];
   GstV4L2Dec *dec = GST_V4L2DEC (decoder);
+  gint n;
 
-  /* pop an empty buffer */
-  memset (&dqbuf, 0, sizeof dqbuf);
-  dqbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-  dqbuf.memory = V4L2_MEMORY_MMAP;
-  if (v4l2_ioctl (dec->fd, VIDIOC_DQBUF, &dqbuf) < 0)
-    goto error_ioctl_dequeue_out;
+  pthread_mutex_lock(&dec->lock);
+  n = 0;
+  while (n < dec->out_buf_cnt && dec->out_buf_flag[n])
+    n++;
+  pthread_mutex_unlock(&dec->lock);
+
+  if (n >= dec->out_buf_cnt) {
+    goto error_no_bufs;
+  }
 
   /* copy GST -> V4L2 */
   buf = frame->input_buffer;
@@ -1304,14 +1511,14 @@ gst_v4l2dec_decode (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   gstdata = mapinfo.data;
   gstsize = mapinfo.size;
 
-  if (gstsize > dec->mmap_size_input[dqbuf.index]) {
+  if (gstsize > dec->mmap_size_input[n]) {
     GST_ERROR_OBJECT (dec,
         "Size exceed, dest (%d) smaller than source (%" G_GSIZE_FORMAT ")\n",
         dec->mmap_size_input[dqbuf.index], gstsize);
     gst_buffer_unmap (buf, &mapinfo);
     return GST_FLOW_ERROR;
   } else {
-    memcpy (dec->mmap_virtual_input[dqbuf.index], gstdata, gstsize);
+    memcpy (dec->mmap_virtual_input[n], gstdata, gstsize);
   }
 
   gst_buffer_unmap (buf, &mapinfo);
@@ -1324,8 +1531,16 @@ gst_v4l2dec_decode (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
 
   /* push AU */
-  qbuf = dqbuf;                 /* index from dqbuf */
-  qbuf.bytesused = gstsize;     /* access unit size */
+  /* Queue V4L2 buffer */
+  memset(&qbuf, 0, sizeof(qbuf));
+  memset(planes, 0, sizeof(planes));
+  qbuf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+  qbuf.memory = V4L2_MEMORY_MMAP;
+  qbuf.index = n;
+  qbuf.length = OUT_PLANES;
+  qbuf.m.planes = planes;
+  qbuf.m.planes[0].length = dec->mmap_size_input[qbuf.index];
+  qbuf.m.planes[0].bytesused = gstsize;     /* access unit size */
 
   /* access unit timestamp */
   if (GST_CLOCK_TIME_IS_VALID (frame->dts))
@@ -1337,7 +1552,11 @@ gst_v4l2dec_decode (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
     GST_VIDEO_DECODER_STREAM_LOCK (decoder);
     goto error_ioctl_enqueue;
   }
-  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+
+  pthread_mutex_lock(&dec->lock);
+  dec->out_buf_flag[n] = 1;
+  pthread_mutex_unlock(&dec->lock);
+
   if (qbuf.flags & V4L2_BUF_FLAG_ERROR) {
     /* either the decoded frame is corrupted (decoding error)
      * or it should not be displayed (e.g. "invisible" VP8 frame) */
@@ -1345,12 +1564,20 @@ gst_v4l2dec_decode (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
     gst_video_decoder_finish_frame (decoder, frame);
   }
 
+  /* We should wait the poll_out_thread to dequeue output buffer with
+   * GST_VIDEO_DECODER_STREAM_UNLOCK. This seems not so right but I have not
+   * found better solution till now.
+   */
+  sem_wait (&dec->sem_done);
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+
   return ret;
 
   /* ERRORS */
-error_ioctl_dequeue_out:
+error_no_bufs:
   {
-    GST_ERROR_OBJECT (dec, "Dequeuing input failed err=%s", strerror (errno));
+    GST_ERROR_OBJECT (dec, "No output buffers");
     return GST_FLOW_ERROR;
   }
 error_ioctl_enqueue:
@@ -1416,7 +1643,7 @@ frame_recycle_thread (void *arg)
 
   GST_LOG_OBJECT (dec, "Recycle buffer index %d", i);
   memset (&qbuf, 0, sizeof qbuf);
-  qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  qbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   qbuf.memory = V4L2_MEMORY_DMABUF;
   qbuf.index = i;
   qbuf.m.fd = fd;

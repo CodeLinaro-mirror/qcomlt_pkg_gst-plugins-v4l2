@@ -13,6 +13,7 @@
 #include <gst/allocators/gstdmabuf.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <linux/videodev2.h>
 
 #ifdef HAVE_LIBV4L2
@@ -55,6 +56,11 @@ struct _GstV4L2Dec
   gint *mmap_size_input;
   gint current_nb_buf_input;    /* used for input munmaping */
 
+  gint out_buf_flag[MAX_BUFFERS];
+  gint out_buf_cnt;
+  pthread_mutex_t lock;
+  sem_t sem_done;
+
   /* Structure representing the state of an incoming or outgoing video stream
      for encoders and decoders. */
   GstVideoCodecState *input_state;
@@ -82,6 +88,8 @@ struct _GstV4L2Dec
 
   GstTask *frame_recycle_task;
   GRecMutex frame_recycle_task_mutex;
+
+  pthread_t poll_out_thread;
 
   GstBuffer *codec_data;
   GstBuffer *header;
