@@ -25,7 +25,7 @@
 GST_DEBUG_CATEGORY (gst_v4l2dec_debug);
 #define GST_CAT_DEFAULT gst_v4l2dec_debug
 
-#define MAX_DEVICES 20          /* Max V4L2 device instances tried */
+#define MAX_DEVICES 33          /* Max V4L2 device instances tried */
 
 #define NB_BUF_INPUT 1
 #define NB_BUF_OUTPUT 2         /* nb frames necessary for display pipeline */
@@ -297,13 +297,8 @@ gst_v4l2dec_open_device (GstV4L2Dec * dec, __u32 fmt, __u32 width, __u32 height,
   gint i = 0;
   gboolean found;
   gchar path[100];
-  struct v4l2_format try_fmt;
   struct v4l2_format s_fmt;
   int libv4l2_fd;
-
-  memset (&try_fmt, 0, sizeof try_fmt);
-  try_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-  try_fmt.fmt.pix_mp.pixelformat = fmt;
 
   memset (&s_fmt, 0, sizeof s_fmt);
   s_fmt.fmt.pix_mp.width = width;
@@ -334,12 +329,6 @@ gst_v4l2dec_open_device (GstV4L2Dec * dec, __u32 fmt, __u32 width, __u32 height,
     libv4l2_fd = v4l2_fd_open (fd, V4L2_DISABLE_CONVERSION);
     if (libv4l2_fd != -1)
       fd = libv4l2_fd;
-
-    ret = v4l2_ioctl (fd, VIDIOC_TRY_FMT, &try_fmt);
-    if (ret < 0) {
-      v4l2_close (fd);
-      continue;
-    }
 
     ret = v4l2_ioctl (fd, VIDIOC_S_FMT, &s_fmt);
     if (ret < 0) {
