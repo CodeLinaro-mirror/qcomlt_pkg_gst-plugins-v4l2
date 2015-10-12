@@ -45,6 +45,7 @@ struct _GstV4L2EncMeta
   GstMeta meta;
   gpointer mem;
   struct v4l2_buffer vbuffer;
+  struct v4l2_plane planes[2];
   gboolean v4l2_dequeued;       /* is this buffer v4l2-dequeued or not */
 };
 
