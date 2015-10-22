@@ -642,6 +642,28 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   if (!gst_v4l2enc_get_controls_from_caps (encoder, info))
     goto error_controls;
 
+  /* Get input state caps */
+  if (1) {
+    GstCaps *caps = enc->input_state->caps;
+    GstStructure *s;
+
+    s = gst_caps_get_structure (caps, 0);
+
+    GST_INFO_OBJECT (enc, "input state caps: %" GST_PTR_FORMAT, caps);
+
+    enc->profile = to_v4l2_profile (s);
+    enc->level = to_v4l2_level (s);
+    enc->pixel_aspect_ratio = to_v4l2_pixel_aspect_ratio (info);
+    GST_DEBUG_OBJECT (enc, "pixel aspect ratio: %d", enc->pixel_aspect_ratio);
+
+    if (gst_structure_has_field (s, "bitrate")) {
+      gint bitrate;
+      gst_structure_get_int (s, "bitrate", &bitrate);
+      GST_DEBUG_OBJECT (enc, "bitrate: %d", bitrate);
+      enc->bitrate = (guint)bitrate;
+    }
+  }
+
   if (streamformat == V4L2_PIX_FMT_H264)
     caps = gst_caps_new_empty_simple ("video/x-h264");
 
