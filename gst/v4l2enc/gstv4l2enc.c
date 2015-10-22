@@ -1125,7 +1125,7 @@ gst_v4l2enc_set_ext_control (GstVideoEncoder * encoder)
   i++;
 
   ctrl[i].id = V4L2_CID_MPEG_VIDEO_BITRATE;
-  ctrl[i].value = enc->bitrate;
+  ctrl[i].value = enc->bitrate * 1024;
   i++;
 
   ctrl[i].id = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
