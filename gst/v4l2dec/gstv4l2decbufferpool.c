@@ -94,7 +94,6 @@ gst_v4l2dec_buffer_pool_alloc_buffer (GstBufferPool * bpool,
   GstBuffer *newbuf;
   GstV4L2DecMeta *meta;
   guint index;
-  struct v4l2_plane planes[1];
 #ifdef USE_V4L2_MEMORY_DMABUF
   struct v4l2_exportbuffer expbuf;
 #endif
@@ -108,11 +107,11 @@ gst_v4l2dec_buffer_pool_alloc_buffer (GstBufferPool * bpool,
       pool);
 
   memset (&meta->vbuffer, 0, sizeof (struct v4l2_buffer));
-  memset(planes, 0, sizeof(planes));
+  memset(meta->planes, 0, sizeof(meta->planes));
   meta->vbuffer.index = index;
   meta->vbuffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   meta->vbuffer.memory = V4L2_MEMORY_MMAP;
-  meta->vbuffer.m.planes = planes;
+  meta->vbuffer.m.planes = meta->planes;
   meta->vbuffer.length = 1;
 
   if (v4l2_ioctl (pool->video_fd, VIDIOC_QUERYBUF, &meta->vbuffer) < 0)
