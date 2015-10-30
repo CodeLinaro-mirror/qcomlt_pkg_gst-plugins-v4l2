@@ -1,3 +1,9 @@
+gst-plugins-v4l2 (0.0~git20151030) jessie; urgency=medium
+
+  * v4l2decbufferpool: move v4l2 planes into meta structure
+
+ -- Nicolas Dechesne <nicolas.dechesne@linaro.org>  Fri, 30 Oct 2015 10:35:58 +0100
+
 gst-plugins-v4l2 (0.0~git20150703) vivid; urgency=medium
 
   * Initial debianization.
