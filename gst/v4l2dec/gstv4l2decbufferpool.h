@@ -43,6 +43,7 @@ struct _GstV4L2DecMeta
 {
   GstMeta meta;
   gpointer mem;
+  struct v4l2_plane planes[1];
   struct v4l2_buffer vbuffer;
 };
 

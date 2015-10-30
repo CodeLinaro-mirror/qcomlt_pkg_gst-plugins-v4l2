@@ -209,7 +209,7 @@ to_v4l2_pixel_aspect_ratio (GstVideoInfo * info)
 
 #define V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT	(V4L2_CID_MPEG_BASE+364)
 
-#define MAX_DEVICES 20          /* max V4L2 device instances tried */
+#define MAX_DEVICES 34          /* max V4L2 device instances tried */
 
 #define NB_BUF_INPUT  1
 #define NB_BUF_OUTPUT 1
@@ -260,8 +260,8 @@ struct type_io_v4l2
 };
 
 struct type_io_v4l2 type_io[] = {
-  {V4L2_BUF_TYPE_VIDEO_OUTPUT, (gchar *) "V4L2_BUF_TYPE_VIDEO_OUTPUT"},
-  {V4L2_BUF_TYPE_VIDEO_CAPTURE, (gchar *) "V4L2_BUF_TYPE_VIDEO_CAPTURE"},
+  {V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, (gchar *) "V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE"},
+  {V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, (gchar *) "V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE"},
 };
 
 static GstStaticPadTemplate gst_v4l2enc_sink_template =
@@ -516,7 +516,7 @@ gst_v4l2enc_open_device (GstV4L2Enc * enc, __u32 sfmt, __u32 pfmt, __u32 width,
   int libv4l2_fd;
 
   found = FALSE;
-  for (i = 0; i < MAX_DEVICES; i++) {
+  for (i = 33; i < MAX_DEVICES; i++) {
     snprintf (path, sizeof (path), "/dev/video%d", i);
 
     fd = open (path, O_RDWR, 0);
@@ -528,11 +528,11 @@ gst_v4l2enc_open_device (GstV4L2Enc * enc, __u32 sfmt, __u32 pfmt, __u32 width,
       fd = libv4l2_fd;
 
     memset (&try_fmt, 0, sizeof try_fmt);
-    try_fmt.fmt.pix.width = width;
-    try_fmt.fmt.pix.height = height;
-    try_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    try_fmt.fmt.pix.sizeimage = (width * height * 3 / 2);
-    try_fmt.fmt.pix.pixelformat = pfmt;
+    try_fmt.fmt.pix_mp.width = width;
+    try_fmt.fmt.pix_mp.height = height;
+    try_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    try_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (width * height * 3 / 2);
+    try_fmt.fmt.pix_mp.pixelformat = pfmt;
 
     ret = v4l2_ioctl (fd, VIDIOC_TRY_FMT, &try_fmt);
     if (ret < 0) {
@@ -541,11 +541,11 @@ gst_v4l2enc_open_device (GstV4L2Enc * enc, __u32 sfmt, __u32 pfmt, __u32 width,
     }
 
     memset (&try_fmt, 0, sizeof try_fmt);
-    try_fmt.fmt.pix.width = width;
-    try_fmt.fmt.pix.height = height;
-    try_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    try_fmt.fmt.pix.sizeimage = ((width * height * 3 / 2) / 2);
-    try_fmt.fmt.pix.pixelformat = sfmt;
+    try_fmt.fmt.pix_mp.width = width;
+    try_fmt.fmt.pix_mp.height = height;
+    try_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    try_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = ((width * height * 3 / 2) / 2);
+    try_fmt.fmt.pix_mp.pixelformat = sfmt;
 
     ret = v4l2_ioctl (fd, VIDIOC_TRY_FMT, &try_fmt);
     if (ret < 0) {
@@ -623,10 +623,11 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   GstV4L2Enc *enc = GST_V4L2ENC (encoder);
 
   gint i;
-  gint type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  gint type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   __u32 streamformat = V4L2_PIX_FMT_H264;
   struct v4l2_requestbuffers reqbuf;
   struct v4l2_buffer querybuf;
+  struct v4l2_plane planes[1];
   struct v4l2_buffer qbuf;
   GstCaps *caps;
   GstVideoInfo *info = &state->info;
@@ -641,6 +642,28 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   if (!gst_v4l2enc_get_controls_from_caps (encoder, info))
     goto error_controls;
 
+  /* Get input state caps */
+  if (1) {
+    GstCaps *caps = enc->input_state->caps;
+    GstStructure *s;
+
+    s = gst_caps_get_structure (caps, 0);
+
+    GST_INFO_OBJECT (enc, "input state caps: %" GST_PTR_FORMAT, caps);
+
+    enc->profile = to_v4l2_profile (s);
+    enc->level = to_v4l2_level (s);
+    enc->pixel_aspect_ratio = to_v4l2_pixel_aspect_ratio (info);
+    GST_DEBUG_OBJECT (enc, "pixel aspect ratio: %d", enc->pixel_aspect_ratio);
+
+    if (gst_structure_has_field (s, "bitrate")) {
+      gint bitrate;
+      gst_structure_get_int (s, "bitrate", &bitrate);
+      GST_DEBUG_OBJECT (enc, "bitrate: %d", bitrate);
+      enc->bitrate = (guint)bitrate;
+    }
+  }
+
   if (streamformat == V4L2_PIX_FMT_H264)
     caps = gst_caps_new_empty_simple ("video/x-h264");
 
@@ -653,7 +676,7 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
 
   /* Memory mapping for CAPTURE buffers in V4L2 */
   memset (&reqbuf, 0, sizeof reqbuf);
-  reqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  reqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   reqbuf.count = NB_BUF_OUTPUT;
   reqbuf.memory = V4L2_MEMORY_MMAP;
   if (v4l2_ioctl (enc->fd, VIDIOC_REQBUFS, &reqbuf) < 0)
@@ -670,8 +693,11 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   gst_v4l2enc_set_params (encoder, info);
 
   memset (&querybuf, 0, sizeof querybuf);
-  querybuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  memset (planes, 0, sizeof planes);
+  querybuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   querybuf.memory = V4L2_MEMORY_MMAP;
+  querybuf.m.planes = planes;
+  querybuf.length = 1;
   for (i = 0; i < reqbuf.count; i++) {
     void *ptr;
     querybuf.index = i;
@@ -680,17 +706,17 @@ gst_v4l2enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
     /* Memory mapping for output buffers in GStreamer */
     if (v4l2_ioctl (enc->fd, VIDIOC_QUERYBUF, &querybuf) < 0)
       goto error_ioc_querybuf;
-    ptr = v4l2_mmap (NULL, querybuf.length, PROT_READ | PROT_WRITE,
-        MAP_SHARED, enc->fd, querybuf.m.offset);
+    ptr = v4l2_mmap (NULL, querybuf.m.planes[0].length, PROT_READ | PROT_WRITE,
+        MAP_SHARED, enc->fd, querybuf.m.planes[0].m.mem_offset);
 
     if (ptr == MAP_FAILED)
       goto error_map_fail;
 
     enc->mmap_virtual_output[i] = ptr;
-    enc->mmap_size_output[i] = querybuf.length;
+    enc->mmap_size_output[i] = querybuf.m.planes[0].length;
 
     qbuf = querybuf;            /* index from querybuf */
-    qbuf.bytesused = 0;         /* enqueue it with no data */
+    qbuf.m.planes[0].bytesused = 0;         /* enqueue it with no data */
     if (v4l2_ioctl (enc->fd, VIDIOC_QBUF, &qbuf) < 0)
       goto error_ioc_qbuf;
   }
@@ -792,6 +818,7 @@ gst_v4l2enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
   gsize gstoffset = 0;
   struct v4l2_buffer dqbuf;
   struct v4l2_buffer qbuf;
+  struct v4l2_plane planes[1];
 
   GstV4L2Enc *enc = GST_V4L2ENC (encoder);
 
@@ -803,12 +830,15 @@ gst_v4l2enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
 
   /* Wait for encoded access unit (will block till available) */
   memset (&dqbuf, 0, sizeof dqbuf);
-  dqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  dqbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   dqbuf.memory = V4L2_MEMORY_MMAP;
+  dqbuf.m.planes = planes;
+  dqbuf.length = 1;
   if (v4l2_ioctl (enc->fd, VIDIOC_DQBUF, &dqbuf) < 0) {
     goto error_ioctl_dequeue_out;
   }
-  gstsize = dqbuf.bytesused;
+
+  gstsize = dqbuf.m.planes[0].bytesused;
 
   ret = gst_video_encoder_allocate_output_frame (encoder, frame, gstsize);
   if (ret)
@@ -943,7 +973,7 @@ gst_v4l2enc_propose_allocation (GstVideoEncoder * encoder, GstQuery * query)
      * double-buffering at input of encoder
      * (encode current frame while next is being
      * treated by downstream element) */
-    gst_query_add_allocation_pool (query, pool, size, 2, 0);
+    gst_query_add_allocation_pool (query, pool, size, 2, 5);
 
     gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, 0);
 
@@ -1117,7 +1147,7 @@ gst_v4l2enc_set_ext_control (GstVideoEncoder * encoder)
   i++;
 
   ctrl[i].id = V4L2_CID_MPEG_VIDEO_BITRATE;
-  ctrl[i].value = enc->bitrate;
+  ctrl[i].value = enc->bitrate * 1024;
   i++;
 
   ctrl[i].id = V4L2_CID_MPEG_VIDEO_H264_MIN_QP;
@@ -1187,7 +1217,7 @@ gst_v4l2enc_set_params (GstVideoEncoder * encoder, GstVideoInfo * info)
   timeperframe.denominator = GST_VIDEO_INFO_FPS_N (info);
   timeperframe.numerator = GST_VIDEO_INFO_FPS_D (info);
 
-  params.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  params.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   params.parm.capture.timeperframe = timeperframe;
   params.parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
 

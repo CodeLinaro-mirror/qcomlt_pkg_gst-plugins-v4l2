@@ -92,6 +92,7 @@ gst_v4l2enc_buffer_pool_alloc_buffer (GstBufferPool * bpool,
   struct v4l2_exportbuffer expbuf;
   GstV4L2Enc *enc = pool->enc;
   GstVideoInfo *info = &enc->info;
+  struct v4l2_plane *planes;
 
   newbuf = gst_buffer_new ();
   meta = GST_V4L2ENC_META_ADD (newbuf);
@@ -103,19 +104,26 @@ gst_v4l2enc_buffer_pool_alloc_buffer (GstBufferPool * bpool,
 
   memset (&meta->vbuffer, 0, sizeof (struct v4l2_buffer));
   meta->vbuffer.index = index;
-  meta->vbuffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  meta->vbuffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   meta->vbuffer.memory = V4L2_MEMORY_MMAP;
+
+  planes = meta->planes;
+  memset (planes, 0, sizeof (*planes));
+
+  meta->vbuffer.m.planes = planes;
+  meta->vbuffer.length = 1;
 
   if (v4l2_ioctl (pool->video_fd, VIDIOC_QUERYBUF, &meta->vbuffer) < 0)
     goto querybuf_failed;
 
   GST_LOG_OBJECT (pool, "  index:     %u", meta->vbuffer.index);
   GST_LOG_OBJECT (pool, "  type:      %d", meta->vbuffer.type);
-  GST_LOG_OBJECT (pool, "  bytesused: %u", meta->vbuffer.bytesused);
+  GST_LOG_OBJECT (pool, "  bytesused: %u", meta->vbuffer.m.planes[0].bytesused);
+  GST_LOG_OBJECT (pool, "  data_offset: %u", meta->vbuffer.m.planes[0].data_offset);
   GST_LOG_OBJECT (pool, "  flags:     %08x", meta->vbuffer.flags);
   GST_LOG_OBJECT (pool, "  field:     %d", meta->vbuffer.field);
   GST_LOG_OBJECT (pool, "  memory:    %d", meta->vbuffer.memory);
-  GST_LOG_OBJECT (pool, "  MMAP offset:  %u", meta->vbuffer.m.offset);
+  GST_LOG_OBJECT (pool, "  MMAP offset:  %x", meta->vbuffer.m.planes[0].m.mem_offset);
 
   memset (&expbuf, 0, sizeof (struct v4l2_exportbuffer));
   expbuf.type = meta->vbuffer.type;
@@ -126,7 +134,7 @@ gst_v4l2enc_buffer_pool_alloc_buffer (GstBufferPool * bpool,
 
   gst_buffer_append_memory (newbuf,
       gst_dmabuf_allocator_alloc (pool->allocator, expbuf.fd,
-          meta->vbuffer.length));
+          meta->vbuffer.m.planes[0].length));
   pool->num_allocated++;
 
   if (v4l2_ioctl (pool->video_fd, VIDIOC_QBUF, &meta->vbuffer) < 0)
@@ -134,6 +142,24 @@ gst_v4l2enc_buffer_pool_alloc_buffer (GstBufferPool * bpool,
 
   meta->v4l2_dequeued = FALSE;
   GST_DEBUG_OBJECT (pool, "Queued output buffer index %d", meta->vbuffer.index);
+
+  //TODO: find better place to fill alignment/offset?
+  {
+    gint chroma_offset;
+    gint chroma_alignment;
+
+    #define LUMA_PLANE 0
+    #define CHROMA_PLANE 1
+
+    info->stride[LUMA_PLANE] = GST_ROUND_UP_128 (info->width);
+    info->stride[CHROMA_PLANE] = info->stride[LUMA_PLANE];
+
+    chroma_alignment = GST_ROUND_UP_128 (info->width) *
+                       GST_ROUND_UP_32 (info->height);
+    chroma_offset = GST_ROUND_UP_N (chroma_alignment, 4096);
+
+    info->offset[CHROMA_PLANE] = chroma_offset;
+  }
 
   gst_buffer_add_video_meta_full (newbuf, GST_VIDEO_FRAME_FLAG_NONE,
       GST_VIDEO_INFO_FORMAT (info), GST_VIDEO_INFO_WIDTH (info),
@@ -244,64 +270,64 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
 
   /* Now configure V4L2 input */
   memset (&s_fmt, 0, sizeof s_fmt);
-  s_fmt.fmt.pix.width = GST_VIDEO_INFO_WIDTH (&info);
-  s_fmt.fmt.pix.height = GST_VIDEO_INFO_HEIGHT (&info);
-  s_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  s_fmt.fmt.pix_mp.width = GST_VIDEO_INFO_WIDTH (&info);
+  s_fmt.fmt.pix_mp.height = GST_VIDEO_INFO_HEIGHT (&info);
+  s_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 
   switch (GST_VIDEO_INFO_FORMAT (&info)) {
     case GST_VIDEO_FORMAT_NV12:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
-      s_fmt.fmt.pix.bytesperline = aligned_width;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 3 / 2);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 3 / 2);
       break;
     case GST_VIDEO_FORMAT_NV21:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV21;
-      s_fmt.fmt.pix.bytesperline = aligned_width;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 3 / 2);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV21;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 3 / 2);
       break;
     case GST_VIDEO_FORMAT_UYVY:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 2;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 2);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_UYVY;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 2;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 2);
       break;
       /* FIXME format VYUY missing replace by YUY2 */
     case GST_VIDEO_FORMAT_YUY2:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_VYUY;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 2;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 2);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_VYUY;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 2;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 2);
       break;
     case GST_VIDEO_FORMAT_RGB:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB24;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 3;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 3);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_RGB24;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 3;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 3);
       break;
     case GST_VIDEO_FORMAT_BGR:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_BGR24;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 3;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 3);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_BGR24;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 3;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 3);
       break;
     case GST_VIDEO_FORMAT_RGBx:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB32;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 4;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 4);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_RGB32;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 4;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 4);
       break;
 #ifdef V4L2_PIX_FMT_XRGB32
     case GST_VIDEO_FORMAT_xRGB:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_XRGB32;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 4;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 4);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_XRGB32;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 4;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 4);
       break;
 #endif
     case GST_VIDEO_FORMAT_BGRx:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_BGR32;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 4;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 4);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_BGR32;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 4;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 4);
       break;
 #ifdef V4L2_PIX_FMT_XBGR32
     case GST_VIDEO_FORMAT_xBGR:
-      s_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_XBGR32;
-      s_fmt.fmt.pix.bytesperline = aligned_width * 4;
-      s_fmt.fmt.pix.sizeimage = (aligned_width * aligned_height * 4);
+      s_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_XBGR32;
+      s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = aligned_width * 4;
+      s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = (aligned_width * aligned_height * 4);
       break;
 #endif
     default:
@@ -314,41 +340,41 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
     goto error_s_fmt;
 
   memset (&g_fmt, 0, sizeof g_fmt);
-  g_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  g_fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   ret = v4l2_ioctl (enc->fd, VIDIOC_G_FMT, &g_fmt);
   if (ret != 0)
     goto error_g_fmt;
 
   GST_DEBUG_OBJECT (enc,
       "Format found from V4L2 : fmt %s, width:%d, height:%d, bytesperline:%d, sizeimage:%d",
-      v4l2_fmt_str (g_fmt.fmt.pix.pixelformat),
-      g_fmt.fmt.pix.width,
-      g_fmt.fmt.pix.height, g_fmt.fmt.pix.bytesperline,
-      g_fmt.fmt.pix.sizeimage);
+      v4l2_fmt_str (g_fmt.fmt.pix_mp.pixelformat),
+      g_fmt.fmt.pix_mp.width,
+      g_fmt.fmt.pix_mp.height, g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline,
+      g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
 
   /* check if a new alignment is necessary from driver */
-  if ((s_fmt.fmt.pix.sizeimage != g_fmt.fmt.pix.sizeimage) ||
-      (s_fmt.fmt.pix.bytesperline != g_fmt.fmt.pix.bytesperline)) {
-    switch (g_fmt.fmt.pix.pixelformat) {
+  if ((s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage != g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage) ||
+      (s_fmt.fmt.pix_mp.plane_fmt[0].bytesperline != g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline)) {
+    switch (g_fmt.fmt.pix_mp.pixelformat) {
       case V4L2_PIX_FMT_NV12:
       case V4L2_PIX_FMT_NV21:
-        align.padding_right = g_fmt.fmt.pix.bytesperline - g_fmt.fmt.pix.width;
-        align.padding_bottom = (g_fmt.fmt.pix.sizeimage /
-            (g_fmt.fmt.pix.bytesperline * 3 / 2)) - g_fmt.fmt.pix.height;
+        align.padding_right = g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline - g_fmt.fmt.pix_mp.width;
+        align.padding_bottom = (g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage /
+            (g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline * 3 / 2)) - g_fmt.fmt.pix_mp.height;
         break;
       case V4L2_PIX_FMT_UYVY:
       case V4L2_PIX_FMT_VYUY:
-        align.padding_right = g_fmt.fmt.pix.bytesperline / 2 -
-            g_fmt.fmt.pix.width;
-        align.padding_bottom = (g_fmt.fmt.pix.sizeimage /
-            g_fmt.fmt.pix.bytesperline) - g_fmt.fmt.pix.height;
+        align.padding_right = g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline / 2 -
+            g_fmt.fmt.pix_mp.width;
+        align.padding_bottom = (g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage /
+            g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline) - g_fmt.fmt.pix_mp.height;
         break;
       case V4L2_PIX_FMT_RGB24:
       case V4L2_PIX_FMT_BGR24:
-        align.padding_right = g_fmt.fmt.pix.bytesperline / 3 -
-            g_fmt.fmt.pix.width;
-        align.padding_bottom = (g_fmt.fmt.pix.sizeimage /
-            g_fmt.fmt.pix.bytesperline) - g_fmt.fmt.pix.height;
+        align.padding_right = g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline / 3 -
+            g_fmt.fmt.pix_mp.width;
+        align.padding_bottom = (g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage /
+            g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline) - g_fmt.fmt.pix_mp.height;
         break;
 #ifdef V4L2_PIX_FMT_XRGB32
       case V4L2_PIX_FMT_XRGB32:
@@ -358,10 +384,10 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
 #endif
       case V4L2_PIX_FMT_RGB32:
       case V4L2_PIX_FMT_BGR32:
-        align.padding_right = g_fmt.fmt.pix.bytesperline / 4 -
-            g_fmt.fmt.pix.width;
-        align.padding_bottom = (g_fmt.fmt.pix.sizeimage /
-            g_fmt.fmt.pix.bytesperline) - g_fmt.fmt.pix.height;
+        align.padding_right = g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline / 4 -
+            g_fmt.fmt.pix_mp.width;
+        align.padding_bottom = (g_fmt.fmt.pix_mp.plane_fmt[0].sizeimage /
+            g_fmt.fmt.pix_mp.plane_fmt[0].bytesperline) - g_fmt.fmt.pix_mp.height;
         break;
       default:
         goto wrong_config;
@@ -404,7 +430,7 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
    */
   if (pool->num_buffers_available) {
     memset (&reqbufs, 0, sizeof reqbufs);
-    reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     reqbufs.count = 0;
     reqbufs.memory = V4L2_MEMORY_MMAP;
     if (v4l2_ioctl (pool->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0)
@@ -412,7 +438,7 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
   }
 
   memset (&reqbufs, 0, sizeof reqbufs);
-  reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  reqbufs.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   reqbufs.count = num_buffers;
   reqbufs.memory = V4L2_MEMORY_MMAP;
   if (v4l2_ioctl (pool->video_fd, VIDIOC_REQBUFS, &reqbufs) < 0)
@@ -422,6 +448,7 @@ gst_v4l2enc_buffer_pool_set_config (GstBufferPool * bpool,
    * adjust size (read size image from g_fmt) and reinject it in pool config
    */
   size = g_fmt.fmt.pix.sizeimage;
+  size = s_fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
 
   /* V4L2 could request more for internal purpose, so we
    * adjust num_buffers and reinject it in pool config
@@ -495,7 +522,7 @@ gst_v4l2enc_buffer_pool_start (GstBufferPool * bpool)
     goto start_failed;
 
   /* Start streaming on output */
-  type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   if (v4l2_ioctl (enc->fd, VIDIOC_STREAMON, &type) < 0)
     goto error_ioc_streamon;
 
@@ -523,7 +550,7 @@ gst_v4l2enc_buffer_pool_stop (GstBufferPool * bpool)
 
   GST_DEBUG_OBJECT (pool, "stop pool");
 
-  type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+  type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
   if (v4l2_ioctl (pool->video_fd, VIDIOC_STREAMOFF, &type) < 0)
     goto stop_failed;
 
@@ -533,7 +560,7 @@ gst_v4l2enc_buffer_pool_stop (GstBufferPool * bpool)
   if (pool->num_buffers > 0) {
     struct v4l2_requestbuffers breq;
     memset (&breq, 0, sizeof (struct v4l2_requestbuffers));
-    breq.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    breq.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     breq.count = 0;
     breq.memory = V4L2_MEMORY_MMAP;
     if (v4l2_ioctl (pool->video_fd, VIDIOC_REQBUFS, &breq) < 0) {
@@ -562,6 +589,7 @@ gst_v4l2enc_buffer_pool_acquire_buffer (GstBufferPool * bpool,
   GstFlowReturn ret;
   GstV4L2EncMeta *meta;
   struct v4l2_buffer vbuffer;
+  struct v4l2_plane *planes;
 
   GST_DEBUG_OBJECT (pool, "Acquiring buffer");
 
@@ -588,8 +616,14 @@ gst_v4l2enc_buffer_pool_acquire_buffer (GstBufferPool * bpool,
   } else {
     /* Dequeue a free V4L2 buffer from driver */
     memset (&vbuffer, 0x00, sizeof (vbuffer));
-    vbuffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    vbuffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     vbuffer.memory = V4L2_MEMORY_MMAP;
+
+    planes = meta->planes;
+    memset (planes, 0x00, sizeof (*planes));
+
+    vbuffer.m.planes = planes;
+    vbuffer.length = 1;
 
     if (v4l2_ioctl (pool->video_fd, VIDIOC_DQBUF, &vbuffer) < 0)
       goto error;
@@ -715,7 +749,7 @@ gst_v4l2enc_buffer_pool_process (GstBufferPool * bpool, GstBuffer * buf)
   if (!meta)
     goto no_meta;
 
-  meta->vbuffer.bytesused = gst_buffer_get_size (buf);
+  meta->vbuffer.m.planes[0].bytesused = gst_buffer_get_size (buf);
 
   /* Frame timestamp */
   if (GST_CLOCK_TIME_IS_VALID (GST_BUFFER_TIMESTAMP (buf)))
